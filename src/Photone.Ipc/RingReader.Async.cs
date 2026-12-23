@@ -6,21 +6,31 @@ using Photone.Ipc.Internal;
 
 namespace Photone.Ipc;
 
-public sealed unsafe partial class RingReader<T> : IValueTaskSource<bool>
+public sealed unsafe partial class RingReader<T> : IValueTaskSource<bool>, ITakeoverWatched
 {
     /// <summary>An idle waiter thread retires after this long without a request (a new one is started by the next suspending <see cref="Wait(int, CancellationToken)"/>).</summary>
     private const int WaiterIdleExitMs = 5_000;
+
+    // _request
+    private const int RequestNone = 0;
+    private const int RequestArmed = 1;                         // made on another thread: the waiter thread was signalled if it was parked
+    private const int RequestDeferred = 2;                      // made on the waiter thread, by code its loop is running: taken when that code returns
+    private const int RequestTakenOver = 3;                     // a deferred request is moving to a new waiter thread: the old one leaves its loop
 
     private ManualResetValueTaskSourceCore<bool> _vts;
     private Thread? _waiter;
     private readonly AutoResetEvent _arm = new(false);          // process-local: wakes a parked waiter thread
     private readonly object _gate = new();                      // guards _waiter against the idle-retire race (slow path only)
-    private int _request;                                       // 1 = a Wait is armed and not yet taken by the waiter thread
+    private int _request;                                       // RequestNone, or a Wait that no waiter thread has taken yet
     private int _waiterParked;                                  // 1 = the waiter thread is blocked (or about to block) on _arm and must be signalled
     private long _asyncTarget;
     private long _asyncDeadline;
     private int _cancelRequested;
     private int _exit;
+    private Thread? _deferredBy;                                // the thread that made the last deferred request
+    private int _watched;                                       // 1 = TakeoverWatch looks at this reader on every tick
+    private int _deferredCount;                                 // identifies the deferred request a tick saw
+    private int _tickDeferred;                                  // _deferredCount at the last tick (watch thread only, but for the start)
     private CancellationTokenRegistration _ctr;
     private CancellationToken _ct;
 
@@ -29,9 +39,14 @@ public sealed unsafe partial class RingReader<T> : IValueTaskSource<bool>
     /// closed/terminated and fewer than <paramref name="count"/> elements will ever arrive (drain with <see cref="TryRead"/>/<see cref="Available"/>; see <see cref="Status"/>).
     /// <c>count == 0</c> ⇒ <see langword="true"/>. One outstanding <c>Wait</c>/<c>WaitSync</c> per reader; the returned task must be awaited exactly once.
     /// The wait itself runs on the reader's waiter thread, which spins for the adaptive budget before it blocks (see <see cref="ReaderOptions.MaxSpinTime"/>).
+    /// To block a thread, call <see cref="WaitSync(int)"/> instead of blocking on the returned task (see <see cref="ReaderOptions.AllowSynchronousContinuations"/>).
     /// NOTE: a <see cref="Chunk{T}"/> may cross an <c>await</c> - its <see cref="Chunk{T}.Data"/> is <see cref="ReadOnlyMemory{T}"/> - but it points into the
     /// ring: do not <see cref="Advance"/> past a chunk while an awaited operation still reads it.
     /// </summary>
+    /// <remarks>
+    /// SIZING: keep <paramref name="count"/> plus the largest bucket the writer reserves within the capacity; otherwise this wait and the writer's
+    /// <see cref="RingBuffer{T}.GetBucket"/> can wait for each other forever (see there).
+    /// </remarks>
     /// <exception cref="OperationCanceledException">Cancelled (via the returned task).</exception>
     /// <exception cref="ReaderEvictedException">The slot was taken away (via the returned task).</exception>
     /// <exception cref="ObjectDisposedException">The reader was disposed (via the returned task when disposed while waiting).</exception>
@@ -56,7 +71,7 @@ public sealed unsafe partial class RingReader<T> : IValueTaskSource<bool>
         }
 
         long target = _r + count;
-        if (_wc >= target || (_wc = Volatile.Read(ref Hdr.WriteCursor)) >= target)
+        if (_wc >= target || PollWriteCursor(target))
         {
             return new ValueTask<bool>(true);                       // hot path: no state, no thread
         }
@@ -66,32 +81,46 @@ public sealed unsafe partial class RingReader<T> : IValueTaskSource<bool>
             return new ValueTask<bool>(false);                      // poll semantics, identical to WaitSync(count, TimeSpan.Zero)
         }
 
-        if (Thread.CurrentThread == _waiter)
-        {
-            return WaitOnWaiterThread(target, timeout, cancellationToken);
-        }
-
+        long deadline = SpinClock.ToDeadline(timeout);
+        bool onWaiterThread = Thread.CurrentThread == Volatile.Read(ref _waiter);
+        BeginWait();                                                // before the spin: Dispose must not unmap what it polls
         long callerSpin = Math.Min(_asyncSpinTicks, _spin.Window);  // never more than the adaptive budget: no spinning on the caller when gaps are long
-        if (callerSpin > 0 && SpinUntil(target, callerSpin, honorCancel: false))
+        if (callerSpin > 0)
         {
-            return new ValueTask<bool>(true);
+            long start = Stopwatch.GetTimestamp();
+            if (SpinUntil(target, Math.Min(callerSpin, deadline - start), honorCancel: false, cancellationToken))
+            {
+                if (onWaiterThread && _spin.IsAdaptive)
+                {
+                    _spin.OnSatisfied(Stopwatch.GetTimestamp() - start);   // an await loop on the waiter thread: the policy has to see its short gaps too
+                }
+
+                Volatile.Write(ref _waitOutstanding, 0);
+                return new ValueTask<bool>(true);
+            }
         }
 
         if (cancellationToken.IsCancellationRequested)
         {
+            Volatile.Write(ref _waitOutstanding, 0);
             return ValueTask.FromCanceled<bool>(cancellationToken);
         }
 
-        BeginWait();
         _vts.Reset();
         short token = _vts.Version;
         _asyncTarget = target;
-        _asyncDeadline = SpinClock.ToDeadline(timeout);
+        _asyncDeadline = deadline;
         Volatile.Write(ref _cancelRequested, 0);
         _ct = cancellationToken;
         _ctr = cancellationToken.CanBeCanceled
             ? cancellationToken.UnsafeRegister(static (s, _) => ((RingReader<T>)s!).OnCancel(), this)
             : default;
+        if (onWaiterThread)
+        {
+            Defer();
+            return new ValueTask<bool>(this, token);
+        }
+
         try
         {
             Arm();
@@ -110,43 +139,96 @@ public sealed unsafe partial class RingReader<T> : IValueTaskSource<bool>
     }
 
     /// <summary>
-    /// <c>Wait</c> called on the reader's own waiter thread, i.e. from a synchronous continuation of the previous wait. Handing the request to the
-    /// waiter would only queue it behind the code that is running right now, so the wait runs here, synchronously, and returns a completed task:
-    /// an <c>await</c> loop over this reader then never suspends while it keeps up, and sync-over-async on this reader cannot deadlock.
+    /// <c>Wait</c> made on the reader's own waiter thread, i.e. by a synchronous continuation of the previous wait. The waiter loop is below that code on the
+    /// stack, so the request is left for it: an <c>await</c> returns to the loop within nanoseconds, and the loop serves the request without a system call or
+    /// a thread hop. Code that does something else first (cancels, awaits another task too) gets a pending task, as on any other thread. Code that never
+    /// returns because it blocks on the result is noticed by <see cref="TakeoverWatch"/>, which moves the loop to another thread.
+    /// <para>
+    /// Dekker pair with <see cref="ITakeoverWatched.OnTakeoverTick"/>: this stores <c>_request</c> (full fence) and then loads <c>_watched</c>; the tick clears
+    /// <c>_watched</c> (full fence) and then loads <c>_request</c>. So a deferred request is always watched.
+    /// </para>
     /// </summary>
-    private ValueTask<bool> WaitOnWaiterThread(long target, TimeSpan timeout, CancellationToken cancellationToken)
+    private void Defer()
     {
-        if (cancellationToken.IsCancellationRequested)
+        _deferredBy = Thread.CurrentThread;
+        _deferredCount++;
+        Interlocked.Exchange(ref _request, RequestDeferred);
+        if (Volatile.Read(ref _watched) == 0 && Interlocked.Exchange(ref _watched, 1) == 0)
         {
-            return ValueTask.FromCanceled<bool>(cancellationToken);
+            Watch();
         }
+    }
 
-        BeginWait();
-        CancellationTokenRegistration registration = default;
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Watch()
+    {
+        Volatile.Write(ref _tickDeferred, _deferredCount - 1);      // the first tick may come at once: only the second one may take this request over
         try
         {
-            if (cancellationToken.CanBeCanceled)
+            TakeoverWatch.Add(this);
+        }
+        catch (Exception ex) when (ex is OutOfMemoryException or ThreadStartException)
+        {
+            Volatile.Write(ref _watched, 0);                        // no thread to be had: the request is pending and an await is served as usual; the next one tries again
+        }
+    }
+
+    /// <summary>
+    /// Watch thread: takes a request over that was there at the previous tick already. A loop that keeps up stays watched while a request happens to be
+    /// deferred at the tick; otherwise its next one starts the watch again. Either way that is once per tick at most, not once per wait.
+    /// </summary>
+    bool ITakeoverWatched.OnTakeoverTick()
+    {
+        if (Volatile.Read(ref _request) != RequestDeferred)
+        {
+            Interlocked.Exchange(ref _watched, 0);                  // full fence: Dekker pair with Defer
+            return Volatile.Read(ref _request) == RequestDeferred && Interlocked.Exchange(ref _watched, 1) == 0;
+        }
+
+        int deferred = Volatile.Read(ref _deferredCount);
+        if (deferred != Volatile.Read(ref _tickDeferred))
+        {
+            Volatile.Write(ref _tickDeferred, deferred);
+            return true;
+        }
+
+        Interlocked.Exchange(ref _watched, 0);
+        TakeOverDeferred();
+        return false;
+    }
+
+    /// <summary>
+    /// Moves a deferred request, and with it the waiter loop, to a new thread, because the code running on the waiter thread does not return to the loop
+    /// (typically it blocks on that very request). The old thread leaves the loop when that code returns. It cannot be parked or serving meanwhile: only
+    /// code the loop is running defers a request, and the loop's next step is to take it (one compare-exchange decides between the two).
+    /// </summary>
+    private void TakeOverDeferred()
+    {
+        Exception failure;
+        lock (_gate)
+        {
+            if (Interlocked.CompareExchange(ref _request, RequestTakenOver, RequestDeferred) != RequestDeferred)
             {
-                Volatile.Write(ref _cancelRequested, 0);
-                _ct = cancellationToken;
-                registration = cancellationToken.UnsafeRegister(static (s, _) => ((RingReader<T>)s!).OnCancel(), this);
+                return;                                             // the loop took it after all
             }
 
-            return new ValueTask<bool>(WaitCore(target, SpinClock.ToDeadline(timeout), honorCancel: cancellationToken.CanBeCanceled));
+            _counters.Takeovers++;
+            try
+            {
+                StartWaiterThread();                                // publishes the new _waiter; the new thread then clears RequestTakenOver
+                return;
+            }
+            catch (Exception ex)                                    // resource exhaustion: nobody else would ever complete the wait
+            {
+                Volatile.Write(ref _request, RequestNone);          // after _waiter = null (StartWaiterThread): the old thread leaves in any case
+                failure = ex;
+            }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            return ValueTask.FromCanceled<bool>(cancellationToken);
-        }
-        catch (Exception ex)
-        {
-            return ValueTask.FromException<bool>(ex);
-        }
-        finally
-        {
-            registration.Dispose();
-            Volatile.Write(ref _waitOutstanding, 0);
-        }
+
+        _ctr.Dispose();
+        _ctr = default;
+        Volatile.Write(ref _waitOutstanding, 0);
+        _vts.SetException(failure);
     }
 
     private void OnCancel()
@@ -158,13 +240,13 @@ public sealed unsafe partial class RingReader<T> : IValueTaskSource<bool>
     /// <summary>
     /// Hands the pending request to the waiter thread. Dekker pair with the waiter's park: we store <c>_request</c> (full fence) and then load
     /// <c>_waiterParked</c>; the waiter stores <c>_waiterParked</c> (full fence) and then loads <c>_request</c>. So either the waiter sees the request and does
-    /// not park, or we see it parked and signal it. While the waiter is spinning (or is this very thread, running a synchronous continuation) arming
-    /// costs no system call.
+    /// not park, or we see it parked and signal it. While the waiter is spinning arming costs no system call. (On the waiter thread itself:
+    /// <see cref="Defer"/>.)
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Arm()
     {
-        Interlocked.Exchange(ref _request, 1);
+        Interlocked.Exchange(ref _request, RequestArmed);
         if (Volatile.Read(ref _waiterParked) != 0 || _waiter is null)
         {
             ArmSlow();
@@ -178,30 +260,38 @@ public sealed unsafe partial class RingReader<T> : IValueTaskSource<bool>
         {
             if (_waiter is null)
             {
-                Volatile.Write(ref _waiterParked, 0);
-                var t = new Thread(WaiterLoop, 256 * 1024)
-                {
-                    IsBackground = true,
-                    Name = "photone-wait-r" + _slot.ToString(CultureInfo.InvariantCulture),
-                };
-                _waiter = t;                                        // before Start: a synchronous continuation on the new thread must recognise it
-                try
-                {
-                    t.Start();
-                }
-                catch
-                {
-                    _waiter = null;
-                    Volatile.Write(ref _waiterParked, 1);           // the next Arm takes the slow path again
-                    throw;
-                }
-
+                StartWaiterThread();
                 return;
             }
         }
 
         _counters.ArmSignals++;
         _arm.Set();
+    }
+
+    /// <summary>
+    /// Starts a thread that becomes the waiter (under <c>_gate</c>). With synchronous continuations it runs the caller's code after each <c>await</c>, so it
+    /// gets the process's default stack size, as a thread-pool thread does; otherwise it runs nothing but <see cref="WaiterLoop"/>.
+    /// </summary>
+    private void StartWaiterThread()
+    {
+        Volatile.Write(ref _waiterParked, 0);
+        var t = new Thread(WaiterLoop, _options.AllowSynchronousContinuations ? 0 : 256 * 1024)
+        {
+            IsBackground = true,
+            Name = "photone-wait-r" + _slot.ToString(CultureInfo.InvariantCulture),
+        };
+        Volatile.Write(ref _waiter, t);                             // before Start: a synchronous continuation on the new thread must recognise it
+        try
+        {
+            t.Start();
+        }
+        catch
+        {
+            Volatile.Write(ref _waiter, null);
+            Volatile.Write(ref _waiterParked, 1);                   // the next Arm takes the slow path again
+            throw;
+        }
     }
 
     private void StopWaiterThread()
@@ -230,9 +320,11 @@ public sealed unsafe partial class RingReader<T> : IValueTaskSource<bool>
     /// <summary>Dispose on the waiter thread itself: an armed request that the loop has not taken yet is completed here with <see cref="ObjectDisposedException"/>.</summary>
     private void CompletePendingRequestOnDispose()
     {
-        if (Volatile.Read(ref _waitOutstanding) == 0 || Interlocked.Exchange(ref _request, 0) == 0)
+        int request = Volatile.Read(ref _request);
+        if (Volatile.Read(ref _waitOutstanding) == 0 || request is RequestNone or RequestTakenOver
+            || Interlocked.CompareExchange(ref _request, RequestNone, request) != request)
         {
-            return;
+            return;                                                 // nothing pending, or a new waiter thread is about to complete it
         }
 
         _ctr.Dispose();
@@ -243,16 +335,28 @@ public sealed unsafe partial class RingReader<T> : IValueTaskSource<bool>
 
     private void WaiterLoop()
     {
+        Thread self = Thread.CurrentThread;
+        if (Volatile.Read(ref _request) == RequestTakenOver)
+        {
+            Volatile.Write(ref _request, RequestNone);              // this thread took the loop over from one that runs the caller's code; _waiter is this thread already
+            Serve();
+        }
+
         while (true)
         {
-            if (Volatile.Read(ref _exit) != 0)
+            int request = Volatile.Read(ref _request);              // acquire: any value stored after a takeover makes the new _waiter visible
+            if (Volatile.Read(ref _exit) != 0 || request == RequestTakenOver || Volatile.Read(ref _waiter) != self)
             {
-                return;
+                return;                                             // disposed, or another thread runs the loop now
             }
 
-            if (Interlocked.Exchange(ref _request, 0) != 0)
+            if (request != RequestNone)
             {
-                Serve();
+                if (Interlocked.CompareExchange(ref _request, RequestNone, request) == request)
+                {
+                    Serve();
+                }
+
                 continue;
             }
 
@@ -355,7 +459,34 @@ public sealed unsafe partial class RingReader<T> : IValueTaskSource<bool>
         }
     }
 
-    bool IValueTaskSource<bool>.GetResult(short token) => _vts.GetResult(token);
+    bool IValueTaskSource<bool>.GetResult(short token)
+    {
+        if (_vts.GetStatus(token) == ValueTaskSourceStatus.Pending && Thread.CurrentThread == _deferredBy)
+        {
+            CompleteSynchronously(token);
+        }
+
+        return _vts.GetResult(token);
+    }
+
+    /// <summary>
+    /// <c>Wait(n).GetAwaiter().GetResult()</c> on a thread that runs, or ran until a takeover, this reader's waiter loop. Reading the result of a pending value
+    /// task is an error elsewhere, but code that continues on the waiter thread may rely on it (a wait made there used to complete synchronously). A deferred
+    /// request is served right here; one that belongs to another thread by now is waited for.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void CompleteSynchronously(short token)
+    {
+        if (Interlocked.CompareExchange(ref _request, RequestNone, RequestDeferred) == RequestDeferred)
+        {
+            Serve();
+            return;
+        }
+
+        using var completed = new ManualResetEventSlim();
+        _vts.OnCompleted(static s => ((ManualResetEventSlim)s!).Set(), completed, token, ValueTaskSourceOnCompletedFlags.None);
+        completed.Wait();
+    }
 
     ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token) => _vts.GetStatus(token);
 

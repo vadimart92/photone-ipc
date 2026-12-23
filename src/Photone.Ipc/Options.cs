@@ -6,6 +6,7 @@ public sealed class RingBufferOptions
     /// <summary>
     /// Initial writer spin budget in <see cref="RingBuffer{T}.GetBucket"/> before a kernel wait (the full ring waits for a reader).
     /// Zero = block immediately; negative = spin forever. Default 20 µs. The budget adapts between 0 and <see cref="MaxSpinTime"/>.
+    /// Readers whose process died are looked for every <see cref="LivenessCheckInterval"/> also while spinning.
     /// </summary>
     public TimeSpan SpinTime { get; init; } = TimeSpan.FromMicroseconds(20);
 
@@ -15,7 +16,10 @@ public sealed class RingBufferOptions
     /// </summary>
     public TimeSpan? MaxSpinTime { get; init; }
 
-    /// <summary>Slice used while the writer is blocked (liveness backstop for readers whose process handle is unavailable). Default 10 ms.</summary>
+    /// <summary>
+    /// How often a waiting writer looks for readers whose process died: while it spins, and while it is blocked (there only a backstop, for readers whose
+    /// process handle is unavailable). Default 10 ms.
+    /// </summary>
     public TimeSpan LivenessCheckInterval { get; init; } = TimeSpan.FromMilliseconds(10);
 
     /// <summary>How long <c>Open</c> waits for the creator to finish initialising (creator liveness is checked meanwhile). Default 5 s.</summary>
@@ -86,7 +90,7 @@ public sealed class ReaderOptions
 
     /// <summary>
     /// Spin budget of <see cref="RingReader{T}.Wait(int, CancellationToken)"/> on the caller's thread before handing the wait to the waiter thread
-    /// (never more than the current adaptive budget). Default 5 µs.
+    /// (never more than the current adaptive budget, nor than the timeout; cancellation ends it). Default 5 µs.
     /// </summary>
     public TimeSpan AsyncSpinTime { get; init; } = TimeSpan.FromMicroseconds(5);
 
@@ -94,14 +98,19 @@ public sealed class ReaderOptions
     /// Run the continuation of a suspended <see cref="RingReader{T}.Wait(int, CancellationToken)"/> directly on the reader's waiter thread instead of queueing
     /// it to the thread pool. Default <see langword="true"/>.
     /// <para>
-    /// An <c>await</c> loop over the reader then runs on that thread (a thread that exists only for this reader) until it awaits something else, and
-    /// every further <c>Wait</c> made there runs synchronously: no thread hop, no system call, no suspension while the loop keeps up. Measured
-    /// cross-process, this turns an awaited delivery from 20-30 µs into the spinning latency of <see cref="RingReader{T}.WaitSync(int)"/>, and avoids the
-    /// thread-pool stalls that spinning readers otherwise provoke.
+    /// An <c>await</c> loop over the reader then runs on that thread (a thread that exists only for this reader, with the process's default stack size)
+    /// until it awaits something else. A further <c>Wait</c> made there returns a pending task when the data is not there yet, as on any other thread, and
+    /// is served as soon as the loop awaits it: no thread hop, no system call beyond the kernel wait itself. Measured cross-process, this turns an awaited
+    /// delivery from 20-30 µs into the spinning latency of <see cref="RingReader{T}.WaitSync(int)"/>, and avoids the thread-pool stalls that spinning
+    /// readers otherwise provoke.
     /// </para>
     /// <para>
-    /// Set it to <see langword="false"/> when the code after the <c>await</c> must run on the thread pool, or when it may block on work that needs a
-    /// different wait of this same reader to be served from another thread. Ignored when the awaiting code captured a synchronization context.
+    /// Code on that thread that has to block should call <see cref="RingReader{T}.WaitSync(int)"/>. Blocking there on a task that depends on a <c>Wait</c>
+    /// of this reader works, but the wait starts only after some 15-50 ms, when the reader notices and moves its waiter to another thread.
+    /// </para>
+    /// <para>
+    /// Set it to <see langword="false"/> when the code after the <c>await</c> must run on the thread pool. Ignored when the awaiting code captured a
+    /// synchronization context.
     /// </para>
     /// </summary>
     public bool AllowSynchronousContinuations { get; init; } = true;

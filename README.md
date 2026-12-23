@@ -66,6 +66,20 @@ Options: `RingBufferOptions { SpinTime = 20 µs, MaxSpinTime = null, LivenessChe
 zero and `MaxSpinTime` (default: `SpinTime`) from the gaps actually observed; `Timeout.InfiniteTimeSpan` never touches the kernel (one busy core
 per waiting side); `TimeSpan.Zero` blocks immediately. See "Waiting: latency versus CPU".
 
+### Sizing the buffer
+
+Keep the largest bucket plus the largest count any reader waits for within the capacity:
+
+```
+largest GetBucket(b) + largest Wait(n) <= Capacity
+```
+
+`Capacity` is the rounded-up value the buffer reports, and `b` is what is reserved, not what is committed. Beyond that sum the two sides can wait for
+each other forever: with a capacity of 16384, 10000 elements published and unread, a writer in `GetBucket(8000)` needs the reader to advance, and a reader in
+`Wait(12000)` needs the writer to publish 2000 more. Neither is dead and nothing breaks the tie, except a timeout or cancellation on the reader's
+side, or `Dispose`. (Exactly, the sum may reach `Capacity + 1`.) A reader that waits for less, or reads what is `Available` before it waits for more,
+does not have the problem.
+
 ### Stream tags
 
 Metadata that belongs to particular elements (a burst start, a timestamp, a change of sample rate) travels with the data. The writer attaches tags to
@@ -246,8 +260,10 @@ All coordination is lock-free through the control block: the writer's `WriteCurs
   up to `SpinTime` (20 µs) while most gaps are shorter than that and not at all while they are longer; `MaxSpinTime` lets it spin through
   longer gaps for sub-microsecond latency.
 * **Async**: `await reader.Wait(n)` hands the wait to a thread owned by the reader, which spins, then blocks, and completes the task.
-  By default (`AllowSynchronousContinuations`) the code after the `await` runs right there, and every further `Wait` made on that thread runs
-  synchronously, so an `await` loop over a reader costs the same as a `WaitSync` loop: no thread-pool hop, no extra system call.
+  By default (`AllowSynchronousContinuations`) the code after the `await` runs right there, and a further `Wait` made on that thread is served by it
+  as soon as the loop awaits, so an `await` loop over a reader costs about the same as a `WaitSync` loop: no thread-pool hop, no extra system call.
+  Such a `Wait` returns a pending task like any other, so it can be cancelled or raced (`Task.WhenAny`) by the code that made it. To block, call
+  `WaitSync`: blocking on the task of a `Wait` made there works, but stalls for 15-50 ms until the reader moves its waiter to another thread.
 * **Signaling**: `Commit` looks at `WaitersMask` and issues a wake only for readers whose wanted cursor is now satisfied; `Advance` wakes the
   writer only when it is the `Advance` that crosses the writer's target. So the fast path never makes a syscall, and a blocked side costs one
   `SetEvent` per sleep, not per commit (measured: 1 M commits against a spinning reader in another process = 0 kernel calls on both sides).
@@ -300,8 +316,8 @@ Reading it:
   `MaxSpinTime = 1 ms` the reader spins through 50 µs-1 ms gaps (0.3-0.9 µs) and goes back to blocking (1-2% CPU) when gaps grow to 5 ms.
   Without spinning, a gap of a millisecond or more costs 30-60 µs, because the core has dropped into a deep idle state.
 - **`await` now costs what `WaitSync` costs.** Before, every suspended wait went through an event, the waiter thread and a thread-pool
-  continuation: 12-100 µs and up to two cores of CPU. With the continuation inline on the reader's thread, an await loop never suspends while it
-  keeps up. Thread-pool continuations stay available (`AllowSynchronousContinuations = false`) and remain slow; with a large spin budget they
+  continuation: 12-100 µs and up to two cores of CPU. With the continuation inline on the reader's thread, an await loop never leaves that thread
+  and needs no system call while it keeps up. Thread-pool continuations stay available (`AllowSynchronousContinuations = false`) and remain slow; with a large spin budget they
   also starve the pool (p99 in the tens of milliseconds), so combine `MaxSpinTime` with the default inline continuations.
 - The p99 columns (in the benchmark output) are dominated by the laptop's scheduler noise in this run (30-60 µs for every mode that blocks).
 
@@ -329,7 +345,7 @@ Intel Core i7-8550U (4 cores / 8 threads, laptop, "Balanced" power plan), 16 GB,
 `Photone.Ipc.Benchmarks.exe --quick` (writer/side A pinned to logical core 2, reader/peer to core 4; different physical cores). RTT = a
 full round trip (A writes 8 bytes, B echoes, A reads); one-way latency is about half. The wake mode is the *reader's* `SpinTime`
 (`spin` = never block, `default` = 20 µs spin then kernel wait, `block` = kernel wait immediately, `async` = `await reader.Wait(1)` with the
-library defaults, i.e. the continuation runs on the reader's waiter thread and later waits there run synchronously, `async-pool` =
+library defaults, i.e. the continuation runs on the reader's waiter thread, which also serves the later waits, `async-pool` =
 `await reader.Wait(1)` with no spin and thread-pool continuations, the v1 async path).
 
 Methodology: warm-up is time-based (500 ms, past the JIT tiering delay). The spin/default rows time batches of 100 round trips and report
@@ -430,7 +446,7 @@ Reading it:
 
 ```
 dotnet build E:\GitHub\photone-ipc\Photone.Ipc.slnx -c Release
-dotnet test  --project E:\GitHub\photone-ipc\tests\Photone.Ipc.Tests\Photone.Ipc.Tests.csproj -c Release     # 419 tests, ~35 s
+dotnet test  --project E:\GitHub\photone-ipc\tests\Photone.Ipc.Tests\Photone.Ipc.Tests.csproj -c Release     # 446 tests, ~50 s
 
 # quick Stopwatch harness (latency + throughput, in-process and cross-process; ~7 s)
 E:\GitHub\photone-ipc\bench\Photone.Ipc.Benchmarks\bin\Release\net10.0\Photone.Ipc.Benchmarks.exe --quick [--cores 2,4]

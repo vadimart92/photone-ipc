@@ -516,7 +516,7 @@ total = G + 2D
       hdr.CreatorStartTime = GetProcessTimes(GetCurrentProcess()).creation        // FIRST
       Volatile.Write(ref hdr.CreatorPid, Environment.ProcessId)                  // SECOND (openers use Pid != 0 && StartTime != 0 to check liveness)
       Magic, Version = 2, ControlBytes = 4096, ElementSize = sizeof(T), MaxReaders = 32, Capacity = C, DataBytes = D, DataOffset = G,
-      TypeHash = Fnv1a32(typeof(T).FullName), SignalBackendId = SignalBackendId.NamedEvent, LayoutFlags = 0,
+      TypeHash = TypeHash(typeof(T)) (§8), SignalBackendId = SignalBackendId.NamedEvent, LayoutFlags = 0,
       CreatorBase = base, InstanceId, ReservationBytes = total, SectionId,
       WriteCursor = 0, ReserveEnd = 0, WriterState = Active, WriterPid = pid, WriterStartTime = creatorStart, WriterEpoch = 1,
       WriterWaiting = 0, WriterWaitFor = 0, masks = 0, ReaderGeneration = 0, EvictedReaders = 0, all slots zero (Free, seq 0, pid 0)
@@ -544,7 +544,7 @@ Unwind on any failure after step 2: mapping.Dispose() (§3.5), backend?.Dispose(
  4. validate (all after the acquire load of InitState), else RingBufferLayoutException with a precise message:
       Magic == PHOTONE1, Version == 2, ControlBytes == 4096, MaxReaders == 32, DataOffset == 65536,
       ElementSize == sizeof(T), Capacity power of two, DataBytes == Capacity * ElementSize, DataBytes % 65536 == 0,
-      TypeHash == 0 || TypeHash == Fnv1a32(typeof(T).FullName), SignalBackendId known to this library, InstanceId != 0
+      TypeHash == 0 || TypeHash == TypeHash(typeof(T)) (§8), SignalBackendId known to this library, InstanceId != 0
     copy D, C, CreatorBase, InstanceId, SectionId, SignalBackendId
     (Magic == PHOTLINK instead: the name is a pooled buffer's alias; resolve it first, §15.4)
  5. UnmapViewOfFile(peek)
@@ -608,7 +608,7 @@ Static constructor asserts: `Unsafe.SizeOf<ControlBlock>() == 4096`, `Unsafe.Siz
 | 24 | i64 | `Capacity` (C) | 0 | | |
 | 32 | i64 | `DataBytes` (D) | 0 | | |
 | 40 | i64 | `DataOffset` = 65536 | 0 | | |
-| 48 | u32 | `TypeHash` (FNV-1a 32 of UTF-16 `typeof(T).FullName`) | 0 | | |
+| 48 | u32 | `TypeHash` (FNV-1a 32 of the UTF-16 type name, §8) | 0 | | |
 | 52 | i32 | `InitState` (0 initializing, 1 ready; `Volatile.Write` last) | 0 | creator | opener spin (acquire) |
 | 56 | u32 | `SignalBackendId` (1 = NamedEvent) | 0 | creator | opener |
 | 60 | u32 | `LayoutFlags` (bit 0 `Pooled`: the section belongs to a `RingBufferPool`, §15) | 0 | creator | opener |
@@ -710,7 +710,7 @@ GetBucket(n):
         SlowGetBucket(n)                         // [NoInlining] §5.3: scan and wait under a local ref, then publish _outstanding behind a full fence and re-check _closed
     _outstanding = true                          // (Reserve, inlined; after SlowGetBucket it is already published)
     long start = _e; _e += n                     // (ReserveEnd is NOT stored: it shares a line with WriterState; post-review #27)
-    return new Bucket<T>(this, new Span<T>(_data + off(start), n), start)
+    return new Bucket<T>(this, new Span<T>(_data + off(start), n), start, ++_bucketId)   // the id tells a stale copy from the outstanding bucket (§5.2)
 
 TryGetBucket(n, out b): same checks; if short: _min = ScanMin(); if still short { b = default; return false }; then as above.
 ```
@@ -719,10 +719,15 @@ Span validity: `off(start) ≤ (C-1)·s`, length `n·s ≤ D` ⇒ the span ends 
 ### 5.2 Writer: Commit (`Bucket.Commit` / `Bucket.Dispose` → `EndWrite`)
 
 ```
-Bucket.Commit(k): if (_committed >= 0) throw InvalidOperationException; if ((uint)k > (uint)Length) throw AOOR; _committed = k; _owner.EndWrite(k); _span = default
-Bucket.Dispose():  if (_committed < 0) { _committed = 0; _owner.EndWrite(0); _span = default; }
+Bucket.Commit(k): if (_committed >= 0) throw InvalidOperationException; if ((uint)k > (uint)Length) throw AOOR; _committed = k; _owner.EndWrite(k, _id, commit: true); _span = default
+Bucket.Dispose():  if (_committed < 0) { _committed = 0; _owner.EndWrite(0, _id, commit: false); _span = default; }
 
-EndWrite(k):
+EndWrite(k, id, commit):
+    if (!_outstanding || id != _bucketId)                     // dropped by CloseWriter, or a copy of the struct whose original is done (DEVIATIONS 60)
+        { RefuseBucket(k, commit); return; }                  // [NoInlining] Commit throws (Commit(0) after a close does not), Dispose is a no-op; no header access
+    EndWriteCore(k)
+
+EndWriteCore(k):                                              // also CloseWriter's way to drop the open bucket
     _w += k; _e = _w                                          // shrink the reservation: next bucket starts at W + k (no holes)
     Interlocked.Exchange(ref Hdr.WriteCursor, _w)             // RELEASE of all bucket data stores + STORE-LOAD fence (Dekker, §5.10) in one locked op
     _counters.Commits++
@@ -771,7 +776,8 @@ WaitForSpace(n):
     long target = _e + n - C                                  // min reader cursor that frees n elements (fixed for this episode; _e == _w here)
     // phase 1: spin, rescanning at most every ~1 µs, polling with pause in between
     clock = SpinClock.Start(_options.SpinTime)
-    while (!clock.Expired) { Thread.SpinWait(1); if (clock.Tick(1 µs)) { _min = ScanMin(); if (C - (_e - _min) >= n) return; } }
+    while (!clock.Expired) { Thread.SpinWait(1); if (clock.Tick(1 µs)) { _min = ScanMin(); if (C - (_e - _min) >= n) return; }
+                             if (clock.Tick(LivenessCheckInterval)) { RefreshLaggards(); SweepLaggards(); } }   // a long or endless spin also evicts the dead (DEVIATIONS 59)
     // phase 2: kernel
     _counters.KernelWaits++
     Volatile.Write(ref Hdr.WriterWaitSinceTick, GetTickCount64())
@@ -837,7 +843,7 @@ SignalWriterIfCrossing(old):
 WaitSync(n, timeout):
     ThrowIfDisposed(); if ((uint)n > (uint)C) throw AOOR; if (n == 0) return true
     long target = _r + n
-    if (_wc >= target || (_wc = Volatile.Read(ref Hdr.WriteCursor)) >= target) return true   // fast path; the cached W is consulted first (it only rises)
+    if (_wc >= target || PollWriteCursor(target)) return true   // fast path; the cached W is consulted first (it only rises)
     if (timeout == TimeSpan.Zero) return false
     BeginWait()                                                 // Exchange(_waitOutstanding, 1) [full fence]; then if (_disposing != 0) { _waitOutstanding = 0; throw ObjectDisposedException }  (Dekker with Dispose, post-review #31)
     try {
@@ -845,7 +851,12 @@ WaitSync(n, timeout):
         return BlockUntil(target, ToDeadline(timeout), honorCancel: false)
     } finally { _waitOutstanding = 0 }
 
-SpinUntil(target, budget):                                     // polls W on every pause; timestamp every 16 iterations
+PollWriteCursor(target):                                       // Dispose on another thread may race a wait and unmap the header (DEVIATIONS 57)
+    Volatile.Write(ref _polling, 1)                             // no fence here: Dispose issues it for every thread (MemoryBarrierProcessWide, §5.9)
+    if (Volatile.Read(ref _disposing) != 0) { _polling = 0; throw ObjectDisposedException }   // [NoInlining]
+    _wc = Volatile.Read(ref Hdr.WriteCursor); Volatile.Write(ref _polling, 0); return _wc >= target
+
+SpinUntil(target, budget):                                     // polls W on every pause; timestamp every 16 iterations; without a writer process handle, a rate-limited PID check (DEVIATIONS 59)
     clock = SpinClock.Start(budget); int i = 0
     while (true) {
         if (Volatile.Read(ref Hdr.WriteCursor) >= target) { _wc = ...; _counters.SpinSuccesses++; return true; }
@@ -1013,10 +1024,12 @@ Dispose():
     if (Interlocked.Exchange(ref _disposed, 1) != 0) return
     GC.SuppressFinalize(this)
     Interlocked.Exchange(ref _disposing, 1); Volatile.Write(ref _cancelRequested, 1)   // full fence: Dekker pair with BeginWait
-    while (Volatile.Read(ref _waitOutstanding) != 0)
+    Interlocked.MemoryBarrierProcessWide()                      // the fence PollWriteCursor leaves out (§5.5): either it sees _disposing, or we see _polling
+    while (Volatile.Read(ref _waitOutstanding) != 0 || Volatile.Read(ref _polling) != 0)
     {
         _backend.WakeReader(_slot)                              // wakes OUR OWN blocked wait (sync on another thread, or the waiter thread) — that is what it is blocked on, not _arm
         Thread.Sleep(1)                                         // every wait path clears _waitOutstanding in its finally; bounded by one wake
+        TakeOverDeferred()                                      // §14.3: the waiter thread may be busy in the caller's code, even blocked on this Dispose
     }
     StopWaiterThread()                                          // under _gate: if a waiter thread exists { _exit = 1; _arm.Set(); Join }
     ReleaseSlot():                                              // shared state is touched only if Slot.Word == _word (we still own the slot)
@@ -1152,7 +1165,7 @@ Auto-reset + at most one waiter per event (enforced by the single-outstanding-wa
 
 ## 7. Async `Wait` with zero steady-state allocation (`RingReader.Async.cs`)
 
-Mechanism: one lazily created waiter thread per `RingReader<T>` (`IsBackground = true`, 256 KiB stack, name `photone-wait-r{i}`) plus an embedded `ManualResetValueTaskSourceCore<bool>` (`RunContinuationsAsynchronously = true`, set once). The reader *is* the `IValueTaskSource<bool>`.
+Mechanism: one lazily created waiter thread per `RingReader<T>` (`IsBackground = true`, 256 KiB stack - the process default when it runs the caller's continuations, DEVIATIONS 61 -, name `photone-wait-r{i}`) plus an embedded `ManualResetValueTaskSourceCore<bool>` (`RunContinuationsAsynchronously = true`, set once). The reader *is* the `IValueTaskSource<bool>`.
 
 ```csharp
 private ManualResetValueTaskSourceCore<bool> _vts;
@@ -1218,7 +1231,8 @@ internal static (long capacity, long dataBytes) Choose(long minCapacity, int s)
     Debug.Assert(dataBytes % 65536 == 0);
     return (capacity, dataBytes);
 }
-internal static uint TypeHash(Type t) => Fnv1a32(t.FullName!.AsSpan());   // over UTF-16 code units; deterministic across processes (string.GetHashCode is randomized)
+// FullName of a generic type contains the versions of its arguments' assemblies; ToString does not (DEVIATIONS 62)
+internal static uint TypeHash(Type t) => Fnv1a32((t.IsGenericType ? t.ToString() : t.FullName).AsSpan());   // over UTF-16 code units; deterministic across processes (string.GetHashCode is randomized)
 ```
 Examples: `float`, 1 000 000 → C = 2^20, D = 4 MiB; `byte`, 1 → 65536; 12-byte struct, 1 → 16384 (192 KiB = 3 × 64 KiB); 24-byte struct, 100 000 → 131072 (3 MiB). Offsets: `(cursor & (C-1)) * s` — mask the element index, then scale. Every span is ≤ C elements so it ends before `data + 2D`. `C ≤ 2^30` keeps every `Span<T>` length an `int`. Cursors are `long` and never wrap in practice (debug assert `≥ 0`). vmcircbuffer's lcm rounding is deliberately not ported (mask beats modulo).
 
@@ -1305,7 +1319,7 @@ Custom harness (`Photone.Ipc.Benchmarks.exe --cross ...`, peer = TestChild `echo
 4. **Live-but-stuck reader stalls the writer forever** — the requested backpressure contract. `MaxReaderLag` (opt-in, Dead tombstone protocol per §5.7) is the escape hatch for later.
 5. **`SEC_COMMIT` charges G + D at creation**; multi-GB rings may hit 1455. `SEC_RESERVE` + on-demand commit is a `LayoutFlags` bit for later.
 6. **Spinning burns a core** per waiting party; every budget is an option; `SpinTime = 0` for oversubscribed hosts.
-7. **`TypeHash` over `typeof(T).FullName`** may differ for the same layout across assemblies; `ElementSize` is the hard check.
+7. **`TypeHash` over the type's name** may differ for the same layout across assemblies; `ElementSize` is the hard check.
 8. **`Wait` returns `false` on writer termination instead of throwing** (deviation from D2). If exception semantics are preferred, add `RingReader.ThrowIfWriterTerminated()`; the decision is isolated to `CheckWriterGone` callers.
 9. **Claims are never reclaimed from live processes** (post-review #28): a process paused forever between its two claim CASes holds a slot until it dies, exactly like a paused Active reader. Only dead-process claims are swept.
 10. **Writer takeover** is out of scope; `WriterEpoch`/`WriterPid` CAS are reserved. A pagefile section dies with its last handle, so a restarted writer needs a keeper handle anyway.
@@ -1388,7 +1402,7 @@ process-local `_arm` auto-reset event), `_waiter` (the thread, or null), `_gate`
 ```
 Wait (caller, not on the waiter thread):
     fast path; zero timeout; caller spin min(AsyncSpinTime, _spin.window); cancelled?
-    BeginWait()                                          // §5.9 Dekker with Dispose
+    (BeginWait() - §5.9 Dekker with Dispose - precedes the caller spin; the spin ends at the deadline and on cancellation, DEVIATIONS 61)
     _vts.Reset(); token = _vts.Version; _asyncTarget/_asyncDeadline/_ct = ...; _cancelRequested = 0; register ct
     Arm(); return ValueTask(this, token)
 Arm:
@@ -1425,18 +1439,32 @@ a spurious wake: the loop re-reads `_request`). Retirement re-reads `_request` u
 
 `ReaderOptions.AllowSynchronousContinuations` (default true) sets `_vts.RunContinuationsAsynchronously = false`: the continuation of a
 suspended `Wait` runs inside `SetResult`, on the waiter thread (unless the awaiter captured a synchronization context). A `Wait` called on
-that thread cannot be served by the loop (the loop is below it on the stack), so it runs synchronously instead:
+that thread cannot be served by the loop at once (the loop is below it on the stack), so the request is left for it (DEVIATIONS 58):
 
 ```
-Wait on the waiter thread: fast path; zero timeout; cancelled?
-    BeginWait(); register ct (OnCancel sets _cancelRequested and wakes our slot event)
-    return completed ValueTask(WaitCore(target, deadline, honorCancel: ct.CanBeCanceled))   // exceptions -> faulted / cancelled ValueTask
-    finally: unregister; _waitOutstanding = 0
+Wait on the waiter thread: as on any other thread (fast path; zero timeout; BeginWait; caller spin; cancelled?; register ct), but instead of Arm:
+Defer:
+    _deferredBy = this thread; _deferredCount++
+    Exchange(_request, Deferred)                          // store [full fence]
+    if _watched == 0 && Exchange(_watched, 1) == 0: _tickDeferred = _deferredCount - 1; TakeoverWatch.Add(this)
+WaiterLoop, when the caller's code has returned to it: CompareExchange(_request, None, Deferred) -> Serve()       // no signal, no system call
+Tick (Internal\TakeoverWatch.cs: one thread per process, 15 ms sleeps, runs only while a reader is watched):
+    no deferred request pending:    Exchange(_watched, 0) [full fence]; re-read _request (Dekker with Defer); done
+    another one than at the last tick: _tickDeferred = _deferredCount; keep watching (the loop is keeping up)
+    the same one:                   TakeOverDeferred()
+TakeOverDeferred (also from Dispose on another thread), under _gate:
+    CompareExchange(_request, TakenOver, Deferred) or return; start a new waiter thread (_waiter = it)
+    new thread: _request = None; Serve(); then the loop       old thread: leaves the loop when the caller's code returns (_waiter != self)
+GetResult on _deferredBy while the wait is pending: serve the request inline, or block until its new owner completes it
 ```
 
-An `await` loop over the reader therefore migrates onto the waiter thread at its first suspension and then never suspends while it keeps up:
-no arm, no thread hop, no system call beyond the kernel wait itself. Sync-over-async on this reader inside the loop completes synchronously
-instead of deadlocking. `Dispose` on the waiter thread: `CompletePendingRequestOnDispose` completes an armed request that the loop has not
+An `await` loop over the reader therefore migrates onto the waiter thread at its first suspension and stays there: every later suspension unwinds to
+the loop and is served by it, with no arm signal, no thread hop and no system call beyond the kernel wait itself. The task is pending meanwhile, so the
+code that made the wait can cancel it or race it against something else. Code that instead blocks that thread on such a wait never returns to the loop;
+the watch thread notices and the wait is served by another thread, 15-50 ms late (once, until that code awaits its way back onto the waiter thread). The two
+cheap ways to block cost nothing extra: `WaitSync`, and `Wait(n).GetAwaiter().GetResult()`, which serves the request in place. A reader enters the
+watch at most once per tick, not once per wait. The watch is a sleeping thread and not a `Timer`, because each timer tick wakes a thread-pool worker
+that then spins for more work: with a timer, a reader with 1-5 ms gaps used 5-7% of a core instead of 1%. `Dispose` on the waiter thread: `CompletePendingRequestOnDispose` completes an armed request that the loop has not
 taken with `ObjectDisposedException` (otherwise `Dispose` would wait for itself), and `StopWaiterThread` sets `_exit` without joining itself;
 the loop exits when control returns to it, before touching `_arm` or the mapping.
 

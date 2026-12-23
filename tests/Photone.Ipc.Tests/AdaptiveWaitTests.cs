@@ -206,9 +206,9 @@ public sealed class AdaptiveWaitTests
     }
 
     [Fact]
-    public Task AsyncInline_ContinuationRunsOnTheWaiterThread_AndLaterWaitsCompleteSynchronously() => Task.Run(AsyncInline_ContinuationRunsOnTheWaiterThread_AndLaterWaitsCompleteSynchronouslyCore);
+    public Task AsyncInline_ContinuationRunsOnTheWaiterThread_AndSoDoesTheRestOfTheLoop() => Task.Run(AsyncInline_ContinuationRunsOnTheWaiterThread_AndSoDoesTheRestOfTheLoopCore);
 
-    private static async Task AsyncInline_ContinuationRunsOnTheWaiterThread_AndLaterWaitsCompleteSynchronouslyCore()
+    private static async Task AsyncInline_ContinuationRunsOnTheWaiterThread_AndSoDoesTheRestOfTheLoopCore()
     {
         using RingBuffer<long> buffer = RingBuffer<long>.Create(1 << 12);
         using RingReader<long> reader = buffer.CreateReader();
@@ -225,15 +225,15 @@ public sealed class AdaptiveWaitTests
             }
         });
 
-        int synchronous = 0;
+        int suspended = 0;
         try
         {
             for (int i = 1; i < 200; i++)
             {
                 ValueTask<bool> vt = reader.Wait(1, RingTestUtil.Long);
-                if (vt.IsCompleted)
+                if (!vt.IsCompleted)
                 {
-                    synchronous++;
+                    suspended++;                                        // pending like on any other thread, but served by this one: see the thread id below
                 }
 
                 Assert.True(await vt.ConfigureAwait(false));
@@ -251,9 +251,9 @@ public sealed class AdaptiveWaitTests
             writer.Wait(RingTestUtil.Long);
         }
 
-        Assert.Equal(199, synchronous);
+        Assert.True(suspended > 100, $"only {suspended} waits were pending: with 1 ms gaps most should be");
         Assert.Equal(0, reader.Counters.ArmSignals);
-        Assert.True(reader.Counters.KernelWaits > 100, $"only {reader.Counters.KernelWaits} kernel waits: the synchronous waits should block with 1 ms gaps");
+        Assert.True(reader.Counters.KernelWaits > 100, $"only {reader.Counters.KernelWaits} kernel waits: the waits should block with 1 ms gaps");
     }
 
     [Fact]
@@ -326,7 +326,7 @@ public sealed class AdaptiveWaitTests
         RingReader<long> reader = buffer.CreateReader();
         await HopOntoWaiterAsync(buffer, reader).ConfigureAwait(false);
 
-        // on the waiter thread: a synchronous wait with a timeout, then dispose right here
+        // on the waiter thread: a wait with a timeout, then dispose right here
         Assert.False(await reader.Wait(1000, TimeSpan.FromMilliseconds(20)).ConfigureAwait(false));
         var sw = Stopwatch.StartNew();
         reader.Dispose();
@@ -348,8 +348,8 @@ public sealed class AdaptiveWaitTests
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
         var sw = Stopwatch.StartNew();
         ValueTask<bool> cancelled = reader.Wait(1, cts.Token);
-        Assert.True(cancelled.IsCompleted, "a wait on the waiter thread completes synchronously, here by cancellation");
-        Assert.True(cancelled.IsCanceled);
+        Assert.False(cancelled.IsCompleted);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await cancelled.ConfigureAwait(false)).ConfigureAwait(false);
         Assert.True(sw.ElapsedMilliseconds >= 30 && sw.ElapsedMilliseconds < 2000, $"cancellation took {sw.ElapsedMilliseconds} ms");
         Assert.False(RingTestUtil.ReaderBitSet(buffer, reader.Slot));
 

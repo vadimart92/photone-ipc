@@ -7,7 +7,7 @@ namespace Photone.Ipc.TestChild;
 /// <summary>
 /// Cross-process test helper. Every verb prints a readiness line on stdout as soon as it is ready and never sleeps (except <c>slow-init</c>).
 /// Element type is always <see cref="long"/>; the deterministic stream stores the absolute cursor in every element (<c>data[c] == c</c>).
-/// Verbs (DESIGN §9): reader | echo | writer | crash-reader | claim-and-die | slow-init | hold-name | spin-reader | pool-reader-loop (§15), plus Stage A's map-region.
+/// Verbs (DESIGN §9): reader | echo | writer | crash-reader | claim-and-die | slow-init | hold-name | spin-reader | pool-reader-loop (§15) | dispose-race | deep-continuation (<see cref="WaitVerbs"/>), plus Stage A's map-region.
 /// </summary>
 internal static unsafe class Program
 {
@@ -37,6 +37,8 @@ internal static unsafe class Program
                 "pool-reader-loop" => PoolReaderLoop(),
                 "tag-writer" => WriteTags(args),
                 "tag-reader" => ReadTags(args),
+                "dispose-race" => WaitVerbs.DisposeRace(args),
+                "deep-continuation" => WaitVerbs.DeepContinuation(args),
                 _ => Unknown(args[0]),
             };
         }
@@ -54,13 +56,13 @@ internal static unsafe class Program
         return 2;
     }
 
-    private static void Print(string line)
+    internal static void Print(string line)
     {
         Console.Out.WriteLine(line);
         Console.Out.Flush();
     }
 
-    private static string Inv(FormattableString s) => s.ToString(CultureInfo.InvariantCulture);
+    internal static string Inv(FormattableString s) => s.ToString(CultureInfo.InvariantCulture);
 
     // ------------------------------------------------------------------ reader / spin-reader
 

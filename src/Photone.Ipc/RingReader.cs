@@ -38,6 +38,7 @@ public sealed unsafe partial class RingReader<T> : IDisposable where T : unmanag
     private int _disposed;
     private int _disposing;
     private int _waitOutstanding;
+    private int _polling;               // 1 while a wait loads the write cursor before it has announced itself in _waitOutstanding
     private long _nextLivenessProbe;    // Stopwatch timestamp of the next writer-liveness probe made by Status (polling readers)
     private readonly long _livenessTicks;
     private readonly long _asyncSpinTicks;
@@ -291,6 +292,10 @@ public sealed unsafe partial class RingReader<T> : IDisposable where T : unmanag
     /// fewer than <paramref name="count"/> elements will ever arrive (check <see cref="Status"/> and <see cref="Available"/>, drain with <see cref="TryRead"/>).
     /// <c>count == 0</c> ⇒ <see langword="true"/>. One outstanding wait per reader.
     /// </summary>
+    /// <remarks>
+    /// SIZING: keep <paramref name="count"/> plus the largest bucket the writer reserves within the capacity; otherwise this wait and the writer's
+    /// <see cref="RingBuffer{T}.GetBucket"/> can wait for each other forever (see there).
+    /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="count"/> exceeds the capacity.</exception>
     /// <exception cref="InvalidOperationException">Another wait is outstanding.</exception>
     /// <exception cref="ReaderEvictedException">The slot was taken away.</exception>
@@ -309,7 +314,7 @@ public sealed unsafe partial class RingReader<T> : IDisposable where T : unmanag
         }
 
         long target = _r + count;
-        if (_wc >= target || (_wc = Volatile.Read(ref Hdr.WriteCursor)) >= target)
+        if (_wc >= target || PollWriteCursor(target))
         {
             return true;                                            // fast path; the cached cursor is consulted first (it only ever rises)
         }
@@ -363,6 +368,34 @@ public sealed unsafe partial class RingReader<T> : IDisposable where T : unmanag
     }
 
     /// <summary>
+    /// A wait's first look at the shared write cursor, before <see cref="BeginWait"/>. <see cref="Dispose"/> on another thread is allowed to race a wait, and it
+    /// may unmap the control block, so the load is announced in <c>_polling</c>. No atomic operation here, where data is usually available already: the fence
+    /// this side of the Dekker pair needs between the store and the load of <c>_disposing</c> is issued by <see cref="Dispose"/>, for every thread of the process
+    /// (<see cref="Interlocked.MemoryBarrierProcessWide"/>). Either Dispose sees <c>_polling</c> and waits, or this sees <c>_disposing</c> and loads nothing.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool PollWriteCursor(long target)
+    {
+        Volatile.Write(ref _polling, 1);
+        if (Volatile.Read(ref _disposing) != 0)
+        {
+            ThrowDisposedWhilePolling();
+        }
+
+        long w = Volatile.Read(ref Hdr.WriteCursor);
+        Volatile.Write(ref _polling, 0);
+        _wc = w;
+        return w >= target;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ThrowDisposedWhilePolling()
+    {
+        Volatile.Write(ref _polling, 0);
+        throw new ObjectDisposedException(GetType().FullName);
+    }
+
+    /// <summary>
     /// Publishes "a wait is in progress" (one per reader) and re-checks for a concurrent <see cref="Dispose"/>: Dispose stores
     /// <c>_disposing</c> with a full fence and then loads <c>_waitOutstanding</c>; we store <c>_waitOutstanding</c> with a full fence and
     /// then load <c>_disposing</c>, so at least one side sees the other (Dekker) and a wait can never start on a reader being disposed.
@@ -383,9 +416,10 @@ public sealed unsafe partial class RingReader<T> : IDisposable where T : unmanag
 
     /// <summary>
     /// Polls W on every pause for <paramref name="budgetTicks"/> Stopwatch ticks (<see cref="long.MaxValue"/> = forever); reads the clock every 16 iterations.
-    /// Returns <see langword="true"/> only when the target is reached; gives up early on dispose, on cancellation (when honoured) and on the cold checks.
+    /// Returns <see langword="true"/> only when the target is reached; gives up early on dispose, on cancellation (when honoured: through
+    /// <c>_cancelRequested</c>, or through a token that is not registered yet) and on the cold checks.
     /// </summary>
-    private bool SpinUntil(long target, long budgetTicks, bool honorCancel)
+    private bool SpinUntil(long target, long budgetTicks, bool honorCancel, CancellationToken cancellationToken = default)
     {
         if (budgetTicks <= 0)
         {
@@ -413,7 +447,8 @@ public sealed unsafe partial class RingReader<T> : IDisposable where T : unmanag
 
             if ((end != long.MaxValue && Stopwatch.GetTimestamp() >= end)
                 || Volatile.Read(ref _disposing) != 0
-                || (honorCancel && Volatile.Read(ref _cancelRequested) != 0))
+                || (honorCancel && Volatile.Read(ref _cancelRequested) != 0)
+                || cancellationToken.IsCancellationRequested)
             {
                 return false;
             }
@@ -430,6 +465,15 @@ public sealed unsafe partial class RingReader<T> : IDisposable where T : unmanag
                 {
                     _writerExited = true;
                     return false;
+                }
+
+                if ((i & 65535) == 0 && _writerProc == 0)
+                {
+                    ProbeWriterLiveness();                          // poll mode (no process handle): a PID check, at most once per LivenessCheckInterval
+                    if (_writerExited)
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -602,10 +646,12 @@ public sealed unsafe partial class RingReader<T> : IDisposable where T : unmanag
             CompletePendingRequestOnDispose();
         }
 
-        while (Volatile.Read(ref _waitOutstanding) != 0)
+        Interlocked.MemoryBarrierProcessWide();                     // the fence PollWriteCursor leaves out, on every thread: see there
+        while (Volatile.Read(ref _waitOutstanding) != 0 || Volatile.Read(ref _polling) != 0)
         {
             _backend.WakeReader(_slot);                             // wakes OUR OWN blocked wait (sync on another thread, or the waiter thread)
             Thread.Sleep(1);                                        // every wait path clears _waitOutstanding in its finally; bounded by one wake
+            TakeOverDeferred();                                     // the waiter thread is busy in the caller's code, possibly blocked on this Dispose
         }
 
         StopWaiterThread();

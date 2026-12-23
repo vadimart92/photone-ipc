@@ -85,3 +85,18 @@ both join arguments and the committed-size checks; each finding below was verifi
 | R8 | Pre-existing, now reachable through a malformed tag snapshot: a claim that failed after activation freed its slot without zeroing the identity fields (a sweeper could evict the next claimant) and without waking a writer blocked on it. | `ReleaseFailedClaim` releases the slot as a disposed reader does. Test: `CorruptRecords_AreReportedInsteadOfFollowed`. |
 | R9 | Hardening: a table between `Array.MaxLength` and `int.MaxValue` bytes made every join throw `OutOfMemoryException`; the join did not bound `TagEnd - TagSnapshotEnd` (hostile jump records could keep it walking) nor check `TagSnapshotW` against the write cursor. | The table is limited to `Array.MaxLength`; the join checks both bounds. Test: `CorruptRecords_AreReportedInsteadOfFollowed`. |
 | R10 | `Layout.Version` was still 3, the number of the unreleased first revision with a different layout; a comment still spoke of tag-space waits. | Version 4; comment fixed. |
+
+# Review notes: waiting, stale buckets, type hash (2026-12-23)
+
+Every finding was reproduced on Windows by a test that fails on the code before the fix, except where noted. Tests: `WaitAndBucketRegressionTests`.
+
+| # | Finding | Fix |
+|---|---|---|
+| W1 | `RingReader.Dispose` on another thread unmapped the header while `Wait` / `WaitSync` read it before `BeginWait` or in the caller spin: access violation. Reproduced within a second for `Wait`; for `WaitSync` the same window exists, but 80 s of the same stress never hit it. | DEVIATIONS 57. |
+| W2 | `Wait` on the waiter thread blocked inside the call: cancelling it afterwards or racing it in `Task.WhenAny` hung. | DEVIATIONS 58. |
+| W3 | A writer that spins forever never evicted a dead reader; a reader that spins forever without a writer process handle never noticed a dead writer. (With `SpinTime` finite and only `MaxSpinTime` infinite the first wait blocked and evicted: not affected.) | DEVIATIONS 59. |
+| W4 | A copy of a committed bucket could commit or drop the bucket after it, also where both start at the same cursor. | DEVIATIONS 60. |
+| W5 | The caller spin of `Wait` ignored the timeout and cancellation when infinite, and outlasted the timeout when finite. | DEVIATIONS 61. |
+| W6 | Continuations ran on a 256 KiB stack: overflow at a depth a thread-pool thread handles. | DEVIATIONS 61. |
+| W7 | The type hash of a generic type contained assembly versions. Confirmed with a writer on .NET 10 and an opener on .NET 11. | DEVIATIONS 62. |
+| W8 | A bucket and a wait that do not fit into the ring together wait for each other forever. | By contract; documented (README "Sizing the buffer", `GetBucket`, `Wait`, `WaitSync`). |

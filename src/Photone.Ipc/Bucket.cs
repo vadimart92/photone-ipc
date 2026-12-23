@@ -11,13 +11,15 @@ public ref struct Bucket<T> : IDisposable where T : unmanaged
     private RingBuffer<T>? _owner;
     private Span<T> _span;
     private readonly long _cursor;
+    private readonly int _id;    // tells the owner this bucket from later ones when a copy of it is used
     private int _committed;      // -1 while open
 
-    internal Bucket(RingBuffer<T> owner, Span<T> span, long cursor)
+    internal Bucket(RingBuffer<T> owner, Span<T> span, long cursor, int id)
     {
         _owner = owner;
         _span = span;
         _cursor = cursor;
+        _id = id;
         _committed = -1;
     }
 
@@ -57,14 +59,14 @@ public ref struct Bucket<T> : IDisposable where T : unmanaged
             throw new ArgumentOutOfRangeException(nameof(index), index, $"index must be between 0 and the bucket length ({_span.Length}).");
         }
 
-        _owner.AddBucketTag(_cursor, _span.Length, index, tag);
+        _owner.AddBucketTag(_id, _cursor, _span.Length, index, tag);
     }
 
     /// <summary>
     /// Publishes the first <paramref name="count"/> elements (<c>0 &lt;= count &lt;= Length</c>) to all readers. Exactly once per bucket;
     /// the unpublished tail is dropped and the next bucket starts at <c>Cursor + count</c>.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The bucket was already committed or disposed.</exception>
+    /// <exception cref="InvalidOperationException">The bucket was already committed or disposed, also through another copy of this struct.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="count"/> exceeds <see cref="Length"/>.</exception>
     public void Commit(int count)
     {
@@ -81,10 +83,13 @@ public ref struct Bucket<T> : IDisposable where T : unmanaged
         _committed = count;
         RingBuffer<T> owner = _owner;
         _span = default;
-        owner.EndWrite(count);
+        owner.EndWrite(count, _id, commit: true);
     }
 
-    /// <summary>Without a prior <see cref="Commit"/>, publishes nothing (<c>Commit(0)</c>). Idempotent.</summary>
+    /// <summary>
+    /// Without a prior <see cref="Commit"/>, publishes nothing (<c>Commit(0)</c>). Idempotent; does nothing on a copy of a bucket that was already committed or
+    /// disposed.
+    /// </summary>
     public void Dispose()
     {
         if (_committed < 0 && _owner is not null)
@@ -92,7 +97,7 @@ public ref struct Bucket<T> : IDisposable where T : unmanaged
             _committed = 0;
             RingBuffer<T> owner = _owner;
             _span = default;
-            owner.EndWrite(0);
+            owner.EndWrite(0, _id, commit: false);
         }
     }
 }
