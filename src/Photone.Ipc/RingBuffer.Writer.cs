@@ -17,6 +17,7 @@ public sealed unsafe partial class RingBuffer<T>
     private long _e;
     private long _min;
     private bool _outstanding;
+    private int _bucketId;                  // identity of the last bucket handed out: a copy of an earlier one is refused (EndWrite)
     private bool _closedWithBucket;
     private SpinPolicy _spaceSpin;
     private Counters _counters;
@@ -45,6 +46,11 @@ public sealed unsafe partial class RingBuffer<T>
     /// Reserves exactly <paramref name="count"/> elements at the head of the ring, blocking (spin, then kernel wait) until the slowest
     /// reader has freed enough space. With zero readers it never blocks. Only one bucket may be outstanding.
     /// </summary>
+    /// <remarks>
+    /// SIZING: keep the largest bucket plus the largest count any reader waits for within <see cref="Capacity"/>. Beyond that, the writer can wait for space
+    /// that a reader frees only after it has received more elements than there are, while that reader waits for the writer: both wait forever, and nothing
+    /// detects it (the reader is alive, the buffer is neither full nor empty). The count that matters here is the one reserved, not the one committed.
+    /// </remarks>
     /// <param name="count">Elements to reserve; <c>1 &lt;= count &lt;= Capacity</c>.</param>
     /// <exception cref="InvalidOperationException">Not the writer, the writer is closed, or a bucket is outstanding.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="count"/> is 0 or exceeds <see cref="Capacity"/>.</exception>
@@ -124,7 +130,7 @@ public sealed unsafe partial class RingBuffer<T>
         _outstanding = true;
         long start = _e;
         _e += count;
-        return new Bucket<T>(this, new Span<T>(_data + Offset(start), count), start);
+        return new Bucket<T>(this, new Span<T>(_data + Offset(start), count), start, ++_bucketId);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -184,21 +190,40 @@ public sealed unsafe partial class RingBuffer<T>
 
     // ------------------------------------------------------------------ Commit
 
-    /// <summary>Publishes <paramref name="count"/> elements of the outstanding bucket (called by <see cref="Bucket{T}"/>).</summary>
-    internal void EndWrite(int count)
+    /// <summary>
+    /// Publishes <paramref name="count"/> elements of bucket <paramref name="bucketId"/> (called by <see cref="Bucket{T}"/>; <paramref name="commit"/> is
+    /// <see langword="false"/> from its <c>Dispose</c>). Refused, before any header access, unless that bucket is the outstanding one.
+    /// </summary>
+    internal void EndWrite(int count, int bucketId, bool commit)
     {
-        if (!_outstanding)
+        if (!_outstanding || bucketId != _bucketId)
         {
-            // The bucket was already closed by RingBuffer.Dispose (CloseWriter drops it): Dispose() is a no-op, Commit(k > 0) is an error.
-            // Checked before any header access: the mapping may already be released.
-            if (count == 0)
-            {
-                return;
-            }
-
-            throw new InvalidOperationException("The bucket is no longer outstanding (the writer was disposed).");
+            RefuseBucket(count, commit);
+            return;
         }
 
+        EndWriteCore(count);
+    }
+
+    /// <summary>
+    /// The bucket is not outstanding: <see cref="CloseWriter"/> dropped it (the mapping may already be released), or it is a copy of a <see cref="Bucket{T}"/>
+    /// whose original was committed or disposed; another bucket may be outstanding by now, possibly with the same cursor. Disposing is a no-op.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void RefuseBucket(int count, bool commit)
+    {
+        bool closed = Volatile.Read(ref _closed) != 0;
+        if (commit && (count != 0 || !closed))
+        {
+            throw new InvalidOperationException(closed
+                ? "The bucket is no longer outstanding (the writer was disposed)."
+                : "The bucket is no longer outstanding: this is a copy of a bucket that was already committed or disposed.");
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void EndWriteCore(int count)
+    {
         if (_tagWork)
         {
             EndWriteWithTags(count);                                // DESIGN §16.4: tags before the write cursor, the snapshots after it, Dispose kept out
@@ -279,7 +304,7 @@ public sealed unsafe partial class RingBuffer<T>
 
     /// <summary>
     /// Two-phase wait until the minimum reader cursor reaches <paramref name="target"/> (free space for a bucket, or tags the readers have read past):
-    /// spin for the adaptive budget (rescanning every ~1 µs), then block; a blocked wait feeds the policy.
+    /// spin for the adaptive budget (rescanning every ~1 µs, and looking for dead readers every liveness interval), then block; a blocked wait feeds the policy.
     /// </summary>
     private void WaitForMin(long target)
     {
@@ -308,6 +333,8 @@ public sealed unsafe partial class RingBuffer<T>
         long end = budget >= long.MaxValue - start ? long.MaxValue : start + budget;
         long rescan = SpinClock.ToTicks(s_rescanInterval);
         long lastScan = start;
+        long livenessTicks = SpinClock.ToTicks(TimeSpan.FromMilliseconds(_livenessMs));
+        long nextSweep = start + livenessTicks;
         int i = 0;
         while (true)
         {
@@ -330,6 +357,18 @@ public sealed unsafe partial class RingBuffer<T>
                 if (Volatile.Read(ref _disposed) != 0)
                 {
                     return false;
+                }
+
+                if (now >= nextSweep)                               // a long or endless spin: a reader whose process died never advances
+                {
+                    RefreshLaggards(target);                        // evicts blockers that are dead when their process is first opened ...
+                    SweepLaggards();                                // ... and those that died since
+                    if (_min >= target)
+                    {
+                        return true;
+                    }
+
+                    nextSweep = Stopwatch.GetTimestamp() + livenessTicks;
                 }
             }
 
@@ -522,7 +561,7 @@ public sealed unsafe partial class RingBuffer<T>
                 _tagWork = false;
             }
 
-            EndWrite(0);
+            EndWriteCore(0);
         }
 
         Volatile.Write(ref Hdr.WriterState, WriterStateClosed);

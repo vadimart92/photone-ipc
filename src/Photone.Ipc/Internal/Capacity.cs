@@ -42,8 +42,11 @@ internal static class Capacity
         return (capacity, dataBytes);
     }
 
-    /// <summary>FNV-1a (32-bit) over the UTF-16 code units of <c>typeof(T).FullName</c>; deterministic across processes.</summary>
-    public static uint TypeHash(Type t) => Fnv1a32(t.FullName.AsSpan());
+    /// <summary>
+    /// FNV-1a (32-bit) over the UTF-16 code units of the type's full name; deterministic across processes. <c>FullName</c> of a constructed generic type names
+    /// the assembly of every type argument with its version, which differs between runtime versions; <c>ToString</c> has the same names without assemblies.
+    /// </summary>
+    public static uint TypeHash(Type t) => Fnv1a32((t.IsGenericType ? t.ToString() : t.FullName).AsSpan());
 
     /// <summary>FNV-1a 32-bit hash over UTF-16 code units.</summary>
     public static uint Fnv1a32(ReadOnlySpan<char> text)

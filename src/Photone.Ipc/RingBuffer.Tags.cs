@@ -108,11 +108,11 @@ public sealed unsafe partial class RingBuffer<T>
         StageTag(tag, _w, sticky: true);
     }
 
-    /// <summary><see cref="Bucket{T}.AddTag{TTag}"/>: element <paramref name="index"/> of the bucket that starts at <paramref name="cursor"/> and holds <paramref name="length"/> elements.</summary>
-    internal void AddBucketTag<TTag>(long cursor, int length, int index, TTag tag) where TTag : ITag
+    /// <summary><see cref="Bucket{T}.AddTag{TTag}"/>: element <paramref name="index"/> of bucket <paramref name="bucketId"/>, which starts at <paramref name="cursor"/> and holds <paramref name="length"/> elements.</summary>
+    internal void AddBucketTag<TTag>(int bucketId, long cursor, int length, int index, TTag tag) where TTag : ITag
     {
         ThrowIfDisposed();
-        if (!_outstanding || cursor != _w || cursor + length != _e || Volatile.Read(ref _closed) != 0)
+        if (!_outstanding || bucketId != _bucketId || cursor != _w || cursor + length != _e || Volatile.Read(ref _closed) != 0)
         {
             throw new InvalidOperationException("The bucket is no longer outstanding.");
         }

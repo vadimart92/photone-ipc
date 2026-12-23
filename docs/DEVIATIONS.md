@@ -290,3 +290,41 @@ Append-only log. Each entry: what the design says, what was done instead, and wh
     `--iterationCount 7`): `WriteRead_Protocol` 19.2 / 19.6 / 21.5 ns against 20.0 / 20.0 / 22.3 ns (256 / 4096 / 65536 elements),
     `WriteRead_FillAndSum` 72.3 ns / 1.05 µs / 16.7 µs against 71.5 ns / 1.12 µs / 17.3 µs, `TagBenchmarks.Protocol_NoTags` 18.5 against 18.4 ns:
     no difference beyond run-to-run noise, and no allocation on either side.
+
+## Waiting and stale buckets (review of 2026-12-23, REVIEW-NOTES W1-W8)
+
+57. **A wait announces its first look at the write cursor, and `RingReader.Dispose` issues a process-wide barrier** (DESIGN §5.5, §5.9). `Wait` and
+    `WaitSync` read the shared cursor before `BeginWait`, so a `Dispose` on another thread could unmap the header under that load: an access violation,
+    which ends the process. `PollWriteCursor` brackets the load with plain stores of `_polling`; the store-load fence that this Dekker pair needs is
+    issued by `Dispose` for all threads (`Interlocked.MemoryBarrierProcessWide`), so the path where data is already there gets no atomic operation. The
+    caller spin of `Wait` now runs after `BeginWait`. `TryRead`, `Advance`, `Available` and `Status` are not covered: they belong to the one consumer
+    thread, and disposing the reader under them remains a misuse.
+    Measured (pinned loop, interleaved with the unfixed code): a wait that finds its data costs 1-3 ns more, a reader's `Dispose` 0.8-0.9 µs more.
+
+58. **`Wait` on the reader's own waiter thread returns a pending task instead of blocking** (DESIGN §14.3). It used to run the whole wait inside the call, so
+    the code that made it could neither cancel it nor pass it to `Task.WhenAny`, and hung. Now the request is left for the waiter loop, which serves it
+    when the caller's code returns to it. The reason it was synchronous, sync-over-async on that thread, still does not deadlock: `GetAwaiter().GetResult()`
+    on the value task serves the request in place, and any other way of blocking is noticed by a watch thread (`Internal\TakeoverWatch.cs`) that moves the loop to a new thread.
+    That last case costs 15-50 ms where it used to cost nothing; `WaitSync` is the call for code that blocks. An `async` method that awaits `Wait` inside
+    another one now suspends there, so its state machine is boxed (the loop that awaits `Wait` directly still allocates nothing).
+    Measured (`--latency`, interleaved): the same median latency within run-to-run noise (0.2-0.4 µs while spinning, the same kernel wake-up otherwise);
+    reader CPU at gaps of 1-5 ms 1.7-2.0% of a core instead of 0.8-1.7%, at 200 µs 4.7% instead of 3.4%.
+
+59. **An endless or long spin looks for dead peers.** The writer evicted dead readers only once it blocked in the kernel, which `SpinTime = infinite` (or a
+    very large one) never does; it now runs the same sweep every `LivenessCheckInterval` while it spins. A reader that has no handle to the writer's
+    process (access denied) probed the writer only between kernel waits; its spin now does the same rate-limited check.
+
+60. **A bucket carries an identity** (DESIGN §5.2). `Bucket<T>` is a struct, and a copy of a committed one could publish or drop the bucket handed out
+    after it. `EndWrite` compares an `int` id (it wraps after 2^32 buckets): a stale `Commit` throws `InvalidOperationException`, a stale `Dispose` does
+    nothing, a stale `AddTag` throws. The id fills what was padding, so the struct keeps its size.
+    Measured: no difference in a pinned write/read loop (25.4 ns against 25.5 ns); BenchmarkDotNet's `WriteRead_Protocol` was too noisy on the day to
+    tell (22-34 ns for the unfixed code, 25-31 ns for this one, at 256 elements).
+
+61. **The caller spin of `Wait` ends at the timeout and on cancellation, and the waiter thread has the default stack size when it runs the caller's code.**
+    An infinite `AsyncSpinTime` ignored both, a finite one could outlast the timeout. The 256 KiB stack was sized for the waiter loop alone; with
+    `AllowSynchronousContinuations` the caller's continuation runs on it and could overflow it. With `false` the stack stays 256 KiB.
+
+62. **The type hash of a generic type is taken from `ToString()`** (DESIGN §8). `FullName` spells out the assembly of every type argument with its version, so
+    a buffer of `KeyValuePair<int,int>` made on .NET 10 could not be opened on .NET 11. Hashes of non-generic types are unchanged. Hashes of generic
+    types change: a build with this fix and one without refuse each other's buffers of a generic `T` ("Element type mismatch"), so update both sides
+    together. `Layout.Version` stays 4, since nothing else about the layout changed and a new version would cut off non-generic buffers too.
